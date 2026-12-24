@@ -77,8 +77,19 @@ python watch.py -k 剪辑 -k 有偿接单 -i 300 --csv found.csv
 ## 它是怎么拿到数据的
 
 优先读页面注入的 `window.__INITIAL_STATE__`（结构化字段，比扒 DOM 稳）；
-拿不到再回落到卡片链接的 `href` 正则提取。两套都在 `watch.py` 顶部，
-`CARD_SELECTORS` 那个元组就是给平台改版预留的一行。
+拿不到再回落到卡片 DOM。两套都在 `watch.py` 顶部，`CARD_SELECTORS` 就是给平台改版预留的那一处。
+
+两个**实测踩出来的坑**，改代码时别绕过：
+
+1. **`search.feeds` 不是数组，是 Vue 的 ref。** 真数组挂在 `_value` 上（不是 `value`）。
+   直接遍历外层对象会一个元素都拿不到，而且**不报错**——只会静默退回 DOM，
+   于是作者列变空。`_unwrap()` 专门处理这个。
+2. **卡片里那个 `/explore/<id>` 的 `<a>` 是 `display:none` 且不带 token，直接访问会被拦。**
+   真正能打开的是带 `xsec_token` 的那条（`a.title` 的 href）。
+   所以提取时优先取 token 链接，CSV 里的地址才是能点的。
+
+页面结构本身（2026-12 实测）：`section.note-item` → `.footer a.title`（标题）
++ `.author .name`（作者）+ `a.title` 的 href（带 token 的链接）。
 
 **所以请把它当"参考实现"，不是"长期服务"。** 页面结构一改，你可能需要自己加一条选择器——
 这是开源脚本和商业软件最本质的区别：前者给你源码和自由度，后者替你承担维护。

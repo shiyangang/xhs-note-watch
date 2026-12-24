@@ -24,6 +24,7 @@ import random
 import re
 import sys
 import time
+import urllib.parse
 from datetime import datetime
 
 SEARCH_URL = "https://www.xiaohongshu.com/search_result?keyword={kw}"
@@ -34,11 +35,12 @@ HOME_URL = "https://www.xiaohongshu.com/explore"
 # 笔记链接里允许出现的其它路径段。大小写不敏感，用 startswith 比对。
 NON_NOTE_SLUGS = ("profile", "user", "channel", "topic", "board")
 
-# 搜索结果页里笔记卡片的几种可能选择器。
+# 搜索结果页里笔记卡片的选择器，按顺序试，命中即停。
+# 2026-12 实测：页面用的是 section.note-item（22 个）；老的 #noteContainer .note-item 已经是 0 命中。
 # 平台改版时先照这里加一条，不用动下面的逻辑。
 CARD_SELECTORS = (
-    "#noteContainer .note-item",
-    'section.note-item',
+    "section.note-item",
+    ".note-item",
     'a[href*="/explore/"]',
 )
 
@@ -83,101 +85,161 @@ def save_seen(path: str, seen: set) -> None:
 
 # ---------------------------------------------------------------- 提取笔记
 
-def _pick(d, *keys, default=""):
-    for k in keys:
-        v = d.get(k)
-        if v not in (None, "", [], {}):
-            return v
-    return default
+def _unwrap(o, depth=0):
+    """解开 Vue 的响应式包装。
+
+    运行时 window.__INITIAL_STATE__ 里的 search.feeds 不是数组，而是一个 ref 对象，
+    真正的数组挂在 _value / _rawValue 上。直接遍历外层对象会一个元素都拿不到，
+    于是静默退回 DOM 兜底方案——这正是「作者列为空」的根因。
+    """
+    while depth < 6 and isinstance(o, dict) and (o.get("__v_isRef") or "_value" in o):
+        nxt = o.get("_value", o.get("_rawValue"))
+        if nxt is None:
+            break
+        o = nxt
+        depth += 1
+    return o
 
 
-def _author_of(card: dict) -> str:
-    a = card.get("user") or card.get("author") or {}
-    if isinstance(a, dict):
-        return str(_pick(a, "nickname", "nick_name", "name", default=""))
-    return str(a or "")
+def _note_url(nid, token):
+    """笔记链接。
+
+    实测：卡片里那个 /explore/<id> 的 <a> 是 display:none 且不带 token，
+    直接访问会被拦；真正能打开的是带 xsec_token 的那条。所以这里优先拼 token。
+    """
+    url = NOTE_URL.format(nid=nid)
+    if token:
+        url += "?xsec_token=%s&xsec_source=pc_search" % urllib.parse.quote(token)
+    return url
 
 
 def _from_initial_state(page) -> list:
     """优先读页面注入的 __INITIAL_STATE__：结构化、比扒 DOM 稳。
 
     取不到就返回空列表，让调用方回落到 DOM 方案。
+    实测字段形态：search.feeds(_value) -> [{id, xsecToken, noteCard:{display_title, user:{nickname}}}]
     """
     try:
         raw = page.evaluate("() => window.__INITIAL_STATE__ || null")
     except Exception:
         return []
-    if not raw:
+    if not isinstance(raw, dict):
         return []
 
-    feeds = []
-    try:
-        search = raw.get("search") or {}
-        feeds = search.get("feeds") or search.get("noteList") or []
-        if not feeds and isinstance(search.get("result"), dict):
-            feeds = search["result"].get("feeds") or []
-    except Exception:
+    search = _unwrap(raw.get("search"))
+    if not isinstance(search, dict):
+        return []
+    feeds = _unwrap(search.get("feeds"))
+    if not isinstance(feeds, list) or not feeds:
+        # 另一种历史嵌套形态，留着以防平台换回包一层 result 的结构
+        result = _unwrap(search.get("result"))
+        if isinstance(result, dict):
+            feeds = _unwrap(result.get("feeds")) or _unwrap(result.get("noteList"))
+    if not isinstance(feeds, list) or not feeds:
         return []
 
     out = []
     for it in feeds:
+        it = _unwrap(it)
         if not isinstance(it, dict):
             continue
-        nid = str(_pick(it, "id", "note_id", "noteId", default="")).strip()
+        nid = str(_unwrap(it.get("id")) or _unwrap(it.get("note_id")) or
+                  _unwrap(it.get("noteId")) or "").strip()
         if not nid:
             continue
-        title = str(_pick(it, "display_title", "title", "noteCard", default="")).strip()
-        card = it.get("note_card") or it.get("noteCard") or {}
-        if isinstance(card, dict) and not title:
-            title = str(_pick(card, "display_title", "title", default="")).strip()
-            nid = str(_pick(card, "note_id", "xsec_id", default=nid))
+        card = _unwrap(it.get("noteCard") or it.get("note_card") or {})
+        if not isinstance(card, dict):
+            card = {}
+        title = str(_unwrap(card.get("display_title")) or
+                    _unwrap(card.get("title")) or
+                    _unwrap(it.get("display_title")) or
+                    _unwrap(it.get("title")) or "").strip()
+        user = _unwrap(card.get("user") or card.get("author") or
+                      it.get("user") or it.get("author")) or {}
+        author = ""
+        if isinstance(user, dict):
+            author = str(_unwrap(user.get("nickname")) or
+                         _unwrap(user.get("nick_name")) or
+                         _unwrap(user.get("name")) or "").strip()
+        elif isinstance(user, str):
+            author = user.strip()
+        token = str(_unwrap(it.get("xsecToken") or it.get("xsec_token")) or "").strip()
         out.append({
             "id": nid,
             "title": re.sub(r"\s+", " ", title)[:120],
-            "author": _author_of(it if "user" in it or "author" in it else card),
-            "url": str(_pick(it, "url", default="") or NOTE_URL.format(nid=nid)),
+            "author": author[:40],
+            "url": _note_url(nid, token),
         })
     return out
 
 
+# 一次 evaluate 取完所有卡片，比逐个 locator 查询少几十次往返，也更不容易被页面重绘打断
+_JS_DOM_CARDS = r"""
+(cfg) => {
+  const abs = h => (!h ? '' : (h.indexOf('http') === 0 ? h : 'https://www.xiaohongshu.com' + h));
+  const clean = s => (s || '').replace(/\s+/g, ' ').trim();
+  let cards = [];
+  for (const s of cfg.sels) {
+    cards = Array.from(document.querySelectorAll(s));
+    if (cards.length) break;
+  }
+  const out = [];
+  for (const raw of cards.slice(0, 80)) {
+    // 命中第三个兜底选择器时，拿到的可能就是卡片里那个 <a> 本身（还是 display:none 的空链接）。
+    // 不往上爬一层的话，标题和作者会全空、链接也不带 token——静默产出垃圾比直接失败更坏。
+    let c = raw;
+    if (c.matches && c.matches('a[href]')) {
+      c = c.closest('.note-item') || c.closest('section') || c.parentElement;
+      if (!c) continue;
+    }
+    // 优先取带 xsec_token 的那条链接；display:none 的裸 /explore/ 链接常常打不开
+    let a = c.querySelector('a.title')
+         || c.querySelector('.footer a[href*="xsec_token"]')
+         || c.querySelector('a[href*="/search_result/"]')
+         || (raw.matches && raw.matches('a[href]') ? raw : null)
+         || c.querySelector('a[href*="/explore/"]');
+    if (!a) continue;
+    const href = a.getAttribute('href') || '';
+    const m = href.match(/\/(?:explore|search_result|discovery\/item)\/([0-9a-zA-Z]{16,})/);
+    if (!m) continue;
+    const slug = m[1].toLowerCase();
+    let skip = false;
+    for (const b of cfg.bad) { if (slug.indexOf(b) === 0) { skip = true; break; } }
+    if (skip) continue;
+    const tEl = a.querySelector('span') || a;
+    const nameEl = c.querySelector('.author .name') || c.querySelector('.name');
+    out.push({
+      id: m[1],
+      title: clean(tEl.innerText).slice(0, 120),
+      author: nameEl ? clean(nameEl.innerText).slice(0, 40) : '',
+      url: abs(href)
+    });
+  }
+  return out;
+}
+"""
+
+
 def _from_dom(page) -> list:
-    """回落方案：直接扒卡片链接的 href 和标题文本。"""
-    for sel in CARD_SELECTORS:
-        try:
-            nodes = page.locator(sel)
-            n = nodes.count()
-        except Exception:
+    """回落方案：直接读卡片 DOM。
+
+    注意取的是 a.title 那条链接（带 xsec_token），不是裸 /explore/<id>。
+    """
+    try:
+        rows = page.evaluate(_JS_DOM_CARDS,
+                             {"sels": list(CARD_SELECTORS),
+                              "bad": list(NON_NOTE_SLUGS)})
+    except Exception:
+        return []
+    out = []
+    for r in rows or []:
+        if not isinstance(r, dict) or not r.get("id"):
             continue
-        if not n:
-            continue
-        out = []
-        for i in range(min(n, 60)):
-            try:
-                a = nodes.nth(i)
-                link = a if a.evaluate("el => el.tagName") == "A" else a.locator("a").first
-                href = link.get_attribute("href") or ""
-                text = (a.inner_text() or "").strip().replace("\n", " ")
-            except Exception:
-                continue
-            # 真实笔记 id 是 24 位十六进制串；放宽到字母数字，容忍平台换发号规则，
-            # 但仍要求 ≥16 位，避免把 /explore/ 之外的短路径误当成笔记。
-            m = re.search(r"/(?:explore|discovery/item)/([0-9a-zA-Z]{16,})", href)
-            if not m:
-                continue
-            _slug = m.group(1).lower()
-            # /explore/profile/…、/explore/user/… 不是笔记，别混进结果
-            if any(_slug.startswith(x) for x in NON_NOTE_SLUGS):
-                continue
-            out.append({
-                "id": m.group(1),
-                "title": re.sub(r"\s+", " ", text)[:120],
-                "author": "",
-                "url": href if href.startswith("http") else
-                       "https://www.xiaohongshu.com" + href,
-            })
-        if out:
-            return out
-    return []
+        out.append({"id": str(r["id"]),
+                    "title": str(r.get("title") or "")[:120],
+                    "author": str(r.get("author") or "")[:40],
+                    "url": str(r.get("url") or NOTE_URL.format(nid=r["id"]))})
+    return out
 
 
 def scrape_notes(page) -> list:
