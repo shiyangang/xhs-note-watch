@@ -28,6 +28,8 @@ from datetime import datetime
 
 SEARCH_URL = "https://www.xiaohongshu.com/search_result?keyword={kw}"
 NOTE_URL = "https://www.xiaohongshu.com/explore/{nid}"
+# 登录模式可以不给关键词（此时还没法搜，先把人放到首页让他扫码）
+HOME_URL = "https://www.xiaohongshu.com/explore"
 
 # 笔记链接里允许出现的其它路径段。大小写不敏感，用 startswith 比对。
 NON_NOTE_SLUGS = ("profile", "user", "channel", "topic", "board")
@@ -254,15 +256,17 @@ def run(args) -> int:
             ctx.close()
             return 2
 
+        # --login 且不传 -k 时 keywords 是空列表，这里必须走首页，
+        # 否则 args.keywords[0] 直接 IndexError，页面停在 about:blank。
+        first_url = (SEARCH_URL.format(kw=args.keywords[0])
+                     if args.keywords else HOME_URL)
         try:
-            page.goto(SEARCH_URL.format(kw=args.keywords[0]),
-                      wait_until="domcontentloaded", timeout=45000)
+            page.goto(first_url, wait_until="domcontentloaded", timeout=45000)
         except Exception as e:
             # 首帧导航失败很常见（网络抖动 / 页面还没稳），重试一次再放弃
-            log("首个关键词打开失败（%s），重试一次…" % str(e)[:120])
+            log("首个页面打开失败（%s），重试一次…" % str(e)[:120])
             try:
-                page.goto(SEARCH_URL.format(kw=args.keywords[0]),
-                          wait_until="domcontentloaded", timeout=45000)
+                page.goto(first_url, wait_until="domcontentloaded", timeout=45000)
             except Exception as e2:
                 log("仍然失败：%s" % str(e2)[:160])
         page.wait_for_timeout(3500)
