@@ -1,0 +1,23 @@
+# 运行产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 登录态 = 凭证，绝对不能提交
+xhs-profile/
+*.profile/
+user_data/
+
+# 采集结果与去重记录（属于使用者数据）
+seen.json
+seen.json.tmp
+*.csv
+!examples/*.csv
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
