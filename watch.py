@@ -235,13 +235,36 @@ def run(args) -> int:
             viewport={"width": 1360, "height": 900},
             args=["--disable-blink-features=AutomationControlled"],
         )
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        # 首次启动（尤其新建 profile）时，持久化上下文自带的空白页可能在这一瞬间
+        # 已经被关闭，直接取 ctx.pages[0] 会抛 list index out of range。
+        # 所以先判空再取，取不到就自己开一个新页；整个获取带一次重试。
+        page = None
+        for _ in range(2):
+            try:
+                pages = ctx.pages                 # 只读一次，避免边判边取产生竞态
+                page = pages[0] if pages else ctx.new_page()
+                if page.is_closed():
+                    page = ctx.new_page()
+                break
+            except Exception as e:
+                log("获取标签页失败（%s），重试一次…" % e)
+                page = None
+        if page is None:
+            log("无法打开浏览器标签页，退出。可先删掉 %s 目录再重试。" % args.profile)
+            ctx.close()
+            return 2
 
         try:
             page.goto(SEARCH_URL.format(kw=args.keywords[0]),
                       wait_until="domcontentloaded", timeout=45000)
         except Exception as e:
-            log("首个关键词打开失败：%s" % e)
+            # 首帧导航失败很常见（网络抖动 / 页面还没稳），重试一次再放弃
+            log("首个关键词打开失败（%s），重试一次…" % str(e)[:120])
+            try:
+                page.goto(SEARCH_URL.format(kw=args.keywords[0]),
+                          wait_until="domcontentloaded", timeout=45000)
+            except Exception as e2:
+                log("仍然失败：%s" % str(e2)[:160])
         page.wait_for_timeout(3500)
 
         if args.login:
